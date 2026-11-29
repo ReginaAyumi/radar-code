@@ -1,4 +1,6 @@
 import math
+from pathlib import Path
+
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.signal import stft
@@ -8,7 +10,7 @@ import torch.nn.functional as F
 
 
 # =============================================================================
-# 1. SNR-CALIBRATED COMPLEX RADAR NOISE SIMULATOR
+# 1. SNR-CALIBRATED COMPLEX RADAR NOISE SIMULATOR (4 NOISE TYPES)
 # =============================================================================
 def add_radar_noise(
     sig: np.ndarray,
@@ -17,8 +19,8 @@ def add_radar_noise(
     rng: np.random.Generator,
 ) -> np.ndarray:
     """
-    Inject calibrated complex noise into a 1D slow-time radar signal at target SNR (dB).
-    Supported noise_type: 'clean', 'awgn', 'impulsive', 'pareto'.
+    Inject calibrated complex interference into a 1D slow-time radar signal at target SNR/SIR (dB).
+    Supported noise_type: 'clean', 'awgn', 'impulsive', 'pareto', 'multipath'.
     """
     if noise_type == "clean" or snr_db is None:
         return sig.astype(np.complex64, copy=True)
@@ -44,12 +46,35 @@ def add_radar_noise(
         phase = rng.uniform(-np.pi, np.pi, size=sig.shape)
         raw = mag * np.exp(1j * phase)
 
+    elif noise_type == "multipath":
+        # Multipath interference: sum_{k=1}^K alpha_k * s(t - tau_k)
+        # 10 delayed reflections (1..10 steps) with random attenuation and phase shift
+        num_paths = 10
+        max_delay = 10
+        raw = np.zeros_like(sig, dtype=np.complex128)
+        delays = rng.integers(1, max_delay + 1, size=num_paths)
+        gains = rng.uniform(0.2, 1.0, size=num_paths) * np.exp(
+            1j * rng.uniform(-np.pi, np.pi, size=num_paths)
+        )
+        for d, g in zip(delays, gains):
+            delayed = np.zeros_like(sig, dtype=np.complex128)
+            delayed[d:] = sig[:-d]
+            raw += g * delayed
+
     else:
         raise ValueError(f"Unsupported noise_type: {noise_type}")
 
     p_raw = float(np.mean(np.abs(raw) ** 2)) + 1e-12
     noise = raw * np.sqrt(p_noise_target / p_raw)
     return (sig + noise).astype(np.complex64)
+
+
+def measure_empirical_snr_db(sig_clean: np.ndarray, sig_noisy: np.ndarray) -> float:
+    """Verify actual realized SNR/SIR (dB) between clean and corrupted complex signals."""
+    diff = sig_noisy.astype(np.complex128) - sig_clean.astype(np.complex128)
+    p_sig = float(np.mean(np.abs(sig_clean.astype(np.complex128)) ** 2)) + 1e-12
+    p_err = float(np.mean(np.abs(diff) ** 2)) + 1e-12
+    return float(10.0 * np.log10(p_sig / p_err))
 
 
 # =============================================================================
@@ -69,11 +94,10 @@ def extract_1d_features(sig: np.ndarray, stat_win: int = 16) -> np.ndarray:
     amp = np.abs(x).astype(np.float32)
     phase = (np.angle(x) / np.pi).astype(np.float32)
 
-    # Vectorized sliding-window skewness and kurtosis
     pad_l = stat_win // 2
     pad_r = stat_win - 1 - pad_l
     amp_pad = np.pad(amp, (pad_l, pad_r), mode="reflect")
-    windows = sliding_window_view(amp_pad, window_shape=stat_win)  # (L, stat_win)
+    windows = sliding_window_view(amp_pad, window_shape=stat_win)
 
     mu = np.mean(windows, axis=1, keepdims=True)
     diff = windows - mu
@@ -112,10 +136,9 @@ def extract_2d_spectrogram(sig: np.ndarray, return_raw_db: bool = False) -> np.n
 
 
 # =============================================================================
-# 3. 1D MODEL: MULTI-SCALE TCN-TRANSFORMER
+# 3. MODEL 1 (1D): MULTI-SCALE TCN-TRANSFORMER (~141.3K PARAMS)
 # =============================================================================
 class Chomp1d(nn.Module):
-    """Trim trailing causal padding to preserve sequence length."""
     def __init__(self, chomp_size: int):
         super().__init__()
         self.chomp_size = chomp_size
@@ -162,12 +185,6 @@ class SinusoidalPositionalEncoding(nn.Module):
 
 
 class MultiScaleTCNTransformer1D(nn.Module):
-    """
-    1D Hybrid Architecture:
-      - Front-end: 3 parallel dilated TCN branches (k=2, 3, 5) for multi-scale local dynamics
-      - Back-end: 2-layer Transformer Encoder (4 heads) for global temporal dependencies
-      - Pooling: Attention + Mean + Std pooling -> MLP Classifier
-    """
     def __init__(
         self,
         in_channels: int = 4,
@@ -217,9 +234,8 @@ class MultiScaleTCNTransformer1D(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, 4, 128)
         feat = torch.cat([self.branch_short(x), self.branch_mid(x), self.branch_long(x)], dim=1)
-        feat = feat.transpose(1, 2)  # (B, 128, 64)
+        feat = feat.transpose(1, 2)
         feat = self.transformer(self.pos_enc(feat))
 
         weights = torch.softmax(self.attn_pool(feat), dim=1)
@@ -227,12 +243,61 @@ class MultiScaleTCNTransformer1D(nn.Module):
         mean_feat = torch.mean(feat, dim=1)
         std_feat = torch.std(feat, dim=1, unbiased=False)
 
-        pooled = torch.cat([attn_feat, mean_feat, std_feat], dim=1)  # (B, 192)
+        pooled = torch.cat([attn_feat, mean_feat, std_feat], dim=1)
         return self.head(pooled)
 
 
 # =============================================================================
-# 4. 2D MODEL: SPECTROGRAM RESNET-18 (SELF-CONTAINED)
+# 4. MODEL 2 (2D PARAMETER-MATCHED): LITE DEPTHWISE-SEPARABLE CNN (~134.4K PARAMS)
+# =============================================================================
+class DepthwiseSeparableConv2d(nn.Module):
+    """MobileNet-style depthwise separable convolution block."""
+    def __init__(self, in_ch: int, out_ch: int, stride: int = 1):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(in_ch, in_ch, kernel_size=3, stride=stride, padding=1, groups=in_ch, bias=False),
+            nn.BatchNorm2d(in_ch),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=1, padding=0, bias=False),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
+
+
+class SpectrogramLiteCNN2D(nn.Module):
+    """
+    Parameter-matched lightweight 2D CNN (134,403 params vs. 141,331 for 1D TCN-Transformer)
+    to isolate whether 2D superiority comes from STFT physics rather than model capacity.
+    """
+    def __init__(self, in_channels: int = 1, num_classes: int = 3, dropout: float = 0.25):
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(in_channels, 32, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            DepthwiseSeparableConv2d(32, 64, stride=2),
+            DepthwiseSeparableConv2d(64, 128, stride=2),
+            DepthwiseSeparableConv2d(128, 128, stride=1),
+            DepthwiseSeparableConv2d(128, 256, stride=2),
+            DepthwiseSeparableConv2d(256, 256, stride=1),
+        )
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(256, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.features(x)
+        x = self.pool(x).flatten(1)
+        return self.fc(x)
+
+
+# =============================================================================
+# 5. MODEL 3 (2D FULL): SPECTROGRAM RESNET-18 (~2.80M PARAMS)
 # =============================================================================
 class BasicBlock2D(nn.Module):
     def __init__(self, in_ch: int, out_ch: int, stride: int = 1):
@@ -257,11 +322,6 @@ class BasicBlock2D(nn.Module):
 
 
 class SpectrogramResNet18(nn.Module):
-    """
-    ResNet-18 architecture tailored for 1-channel 2D Micro-Doppler Spectrograms (1, 64, 25).
-    Uses base_width=32 (~2.8M params) to prevent overfitting on compact radar datasets while
-    preserving full ResNet-18 depth (8 residual blocks).
-    """
     def __init__(self, in_channels: int = 1, num_classes: int = 3, base_width: int = 32, dropout: float = 0.3):
         super().__init__()
         self.stem = nn.Sequential(
@@ -298,3 +358,103 @@ class SpectrogramResNet18(nn.Module):
 
 def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+# =============================================================================
+# 6. STANDALONE DIAGNOSTIC VERIFICATION (Run: python 2_radar_utils.py)
+# =============================================================================
+if __name__ == "__main__":
+    import matplotlib.pyplot as plt
+
+    results_dir = Path("results")
+    results_dir.mkdir(exist_ok=True)
+    dataset_path = Path("radar_dataset.npz")
+
+    print("=" * 78)
+    print("STEP 2 VERIFICATION: NOISE CALIBRATION, FEATURES, AND MODEL ARCHITECTURES")
+    print("=" * 78)
+
+    if dataset_path.exists():
+        data = np.load(dataset_path, allow_pickle=True)
+        # Pick a clean DJI Mavic 0-deg test window for visual inspection
+        y_test = data["y_test"]
+        sample_idx = int(np.where(y_test == 1)[0][0])
+        sig_clean = data["X_test"][sample_idx]
+        sample_label = f"{data['class_names'][1]} (Test #{sample_idx})"
+    else:
+        rng_tmp = np.random.default_rng(0)
+        sig_clean = (rng_tmp.standard_normal(128) + 1j * rng_tmp.standard_normal(128)).astype(np.complex64) * 5e4
+        sample_label = "Synthetic Complex Signal"
+
+    print(f"\n[Check 1] Empirical SNR Calibration Check on {sample_label}:")
+    print(f"{'Noise Type':12s} | {'Target SNR':>10s} | {'Measured SNR':>12s} | {'1D Shape & Range':>22s} | {'2D Shape & NaN':>16s}")
+    print("-" * 82)
+
+    rng = np.random.default_rng(42)
+    vis_signals = {"Clean": sig_clean}
+
+    for ntype in ["awgn", "impulsive", "pareto", "multipath"]:
+        for snr in [10.0, 0.0, -5.0]:
+            sig_n = add_radar_noise(sig_clean, ntype, snr, rng)
+            meas_snr = measure_empirical_snr_db(sig_clean, sig_n)
+            f1 = extract_1d_features(sig_n)
+            f2 = extract_2d_spectrogram(sig_n)
+            assert abs(meas_snr - snr) < 0.05, f"SNR calibration error for {ntype}: {meas_snr} vs {snr}"
+            assert not np.isnan(f1).any() and not np.isinf(f1).any()
+            assert not np.isnan(f2).any() and not np.isinf(f2).any()
+            if snr == 0.0:
+                vis_signals[f"{ntype.upper()} (0 dB)"] = sig_n
+                print(
+                    f"{ntype:12s} | {snr:+8.1f} dB | {meas_snr:+10.2f} dB | "
+                    f"{str(f1.shape)} [{f1.min():+.2f},{f1.max():+.2f}] | {str(f2.shape)} NaN=False"
+                )
+            else:
+                print(f"{ntype:12s} | {snr:+8.1f} dB | {meas_snr:+10.2f} dB | {'OK':>22s} | {'OK':>16s}")
+
+    print("\n[Check 2] Model Parameter Count & Forward Pass Check:")
+    m_1d = MultiScaleTCNTransformer1D(in_channels=4, num_classes=3)
+    m_2d_lite = SpectrogramLiteCNN2D(in_channels=1, num_classes=3)
+    m_2d_res = SpectrogramResNet18(in_channels=1, num_classes=3, base_width=32)
+
+    o1 = m_1d(torch.randn(2, 4, 128))
+    o2 = m_2d_lite(torch.randn(2, 1, 64, 25))
+    o3 = m_2d_res(torch.randn(2, 1, 64, 25))
+    print(f"  1D Multi-Scale TCN-Transformer : {count_parameters(m_1d):9,d} params | out={tuple(o1.shape)}")
+    print(f"  2D Lite-CNN (Parameter-Matched): {count_parameters(m_2d_lite):9,d} params | out={tuple(o2.shape)}")
+    print(f"  2D Spectrogram ResNet-18       : {count_parameters(m_2d_res):9,d} params | out={tuple(o3.shape)}")
+
+    # Visual verification plot: Clean vs. 4 Noises at 0 dB (Row 1: 1D Amp, Row 2: 1D Phase, Row 3: 2D STFT)
+    fig, axes = plt.subplots(3, 5, figsize=(20, 9.5))
+    for col, (title, sig) in enumerate(vis_signals.items()):
+        f1 = extract_1d_features(sig)
+        spec_db = extract_2d_spectrogram(sig, return_raw_db=True)
+
+        axes[0, col].plot(f1[0], color="#1565C0", linewidth=1.2)
+        axes[0, col].set_title(f"{title}\n1D Normalized Amplitude", fontsize=9.5, fontweight="bold")
+        axes[0, col].grid(True, linestyle=":", alpha=0.6)
+        if col == 0:
+            axes[0, col].set_ylabel("Amplitude")
+
+        axes[1, col].plot(f1[1], color="#2E7D32", linewidth=1.0)
+        axes[1, col].set_title("1D Instantaneous Phase", fontsize=9)
+        axes[1, col].grid(True, linestyle=":", alpha=0.6)
+        if col == 0:
+            axes[1, col].set_ylabel("Phase / pi")
+
+        im = axes[2, col].imshow(
+            spec_db, aspect="auto", origin="lower", cmap="jet",
+            vmin=np.percentile(spec_db, 5), vmax=np.percentile(spec_db, 99.5)
+        )
+        axes[2, col].set_title("2D Complex STFT (dB)", fontsize=9)
+        axes[2, col].set_xlabel("Time Window (25)")
+        if col == 0:
+            axes[2, col].set_ylabel("Doppler Bin (64)")
+        plt.colorbar(im, ax=axes[2, col], fraction=0.046, pad=0.04)
+
+    plt.suptitle(f"Noise & Feature Verification Across All 4 Channels — {sample_label}", fontsize=12, fontweight="bold")
+    plt.tight_layout()
+    out_fig = results_dir / "verify_step2_noises_and_features.png"
+    plt.savefig(out_fig, dpi=150)
+    plt.close(fig)
+    print(f"\n[Check 3] Saved visual noise verification plot -> {out_fig}")
+    print("All Step 2 verifications PASSED.")

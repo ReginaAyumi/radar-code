@@ -2,6 +2,7 @@ import json
 import time
 import random
 from pathlib import Path
+from importlib import import_module
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -10,7 +11,6 @@ import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 from sklearn.metrics import accuracy_score, f1_score, recall_score, roc_auc_score, confusion_matrix
 
-from importlib import import_module
 utils = import_module("2_radar_utils")
 
 
@@ -29,12 +29,21 @@ WEIGHT_DECAY = 1e-4
 PATIENCE = 10
 
 # Mild AWGN augmentation during training (50% clean, 50% AWGN 5-20 dB).
-# Impulsive and Pareto noise remain strictly UNSEEN during training.
+# Impulsive, Pareto, and Multipath interference remain strictly UNSEEN during training.
 TRAIN_AWGN_AUG = True
 AUG_SNR_RANGE = (5.0, 20.0)
 
-NOISE_TYPES = ["awgn", "impulsive", "pareto"]
+NOISE_TYPES = ["awgn", "impulsive", "pareto", "multipath"]
 SNR_LEVELS = [20.0, 10.0, 5.0, 0.0, -5.0, -10.0]
+
+# Experiment B: Held-out unseen azimuth angles
+UNSEEN_ANGLES = ["45", "135"]
+
+MODEL_SPECS = [
+    ("1d", "1D Multi-Scale TCN-Transformer", "1d", lambda n: utils.MultiScaleTCNTransformer1D(4, n)),
+    ("2d_lite", "2D Lite-CNN (Param-Matched)", "2d", lambda n: utils.SpectrogramLiteCNN2D(1, n)),
+    ("2d_resnet", "2D Spectrogram ResNet-18", "2d", lambda n: utils.SpectrogramResNet18(1, n, base_width=32)),
+]
 
 
 def set_seed(seed: int):
@@ -46,7 +55,7 @@ def set_seed(seed: int):
 
 
 # =============================================================================
-# PYTORCH DATASET (ON-THE-FLY FEATURE EXTRACTION + OPTIONAL AWGN AUGMENTATION)
+# PYTORCH DATASET
 # =============================================================================
 class RadarDataset(Dataset):
     def __init__(self, X_complex: np.ndarray, y: np.ndarray, mode: str, augment: bool = False, seed: int = 42):
@@ -73,7 +82,14 @@ class RadarDataset(Dataset):
 # =============================================================================
 # TRAINING & EVALUATION UTILITIES
 # =============================================================================
-def train_model(model: nn.Module, train_loader: DataLoader, val_loader: DataLoader, device: torch.device, save_path: Path, name: str):
+def train_model(
+    model: nn.Module,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    device: torch.device,
+    save_path: Path,
+    name: str,
+):
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS)
@@ -81,11 +97,10 @@ def train_model(model: nn.Module, train_loader: DataLoader, val_loader: DataLoad
     best_val_loss = float("inf")
     best_val_acc = 0.0
     wait = 0
-    history = {"train_loss": [], "val_loss": [], "val_acc": []}
 
-    print(f"\n{'=' * 65}")
-    print(f"Training {name} | Trainable Params: {utils.count_parameters(model):,} | Device: {device}")
-    print(f"{'=' * 65}")
+    print(f"\n{'=' * 72}")
+    print(f"Training {name} | Params: {utils.count_parameters(model):,} | Device: {device}")
+    print(f"{'=' * 72}")
 
     t_start = time.perf_counter()
     for epoch in range(1, EPOCHS + 1):
@@ -103,7 +118,6 @@ def train_model(model: nn.Module, train_loader: DataLoader, val_loader: DataLoad
         tr_loss /= len(train_loader.dataset)
         scheduler.step()
 
-        # Validation
         model.eval()
         va_loss = 0.0
         preds, targets = [], []
@@ -118,10 +132,6 @@ def train_model(model: nn.Module, train_loader: DataLoader, val_loader: DataLoad
         va_loss /= len(val_loader.dataset)
         va_acc = accuracy_score(np.concatenate(targets), np.concatenate(preds))
 
-        history["train_loss"].append(tr_loss)
-        history["val_loss"].append(va_loss)
-        history["val_acc"].append(va_acc)
-
         if epoch == 1 or epoch % 5 == 0 or va_loss < best_val_loss:
             marker = "*" if va_loss < best_val_loss else " "
             print(f"Epoch {epoch:02d}/{EPOCHS} | Train Loss: {tr_loss:.4f} | Val Loss: {va_loss:.4f} | Val Acc: {va_acc * 100:6.2f}% {marker}")
@@ -134,65 +144,70 @@ def train_model(model: nn.Module, train_loader: DataLoader, val_loader: DataLoad
         else:
             wait += 1
             if wait >= PATIENCE:
-                print(f"Early stopping triggered at epoch {epoch} (Best Val Acc: {best_val_acc * 100:.2f}%).")
+                print(f"Early stopping at epoch {epoch} (Best Val Acc: {best_val_acc * 100:.2f}%).")
                 break
 
     elapsed = time.perf_counter() - t_start
     print(f"Finished {name} in {elapsed:.1f}s | Best Val Acc: {best_val_acc * 100:.2f}% | Saved -> {save_path}")
     model.load_state_dict(torch.load(save_path, map_location=device, weights_only=True))
-    return model, history
+    return model
 
 
 @torch.no_grad()
-def evaluate_on_waveforms(model: nn.Module, X_noisy: np.ndarray, y_true: np.ndarray, mode: str, device: torch.device):
-    """Evaluate a trained model on a pre-generated set of complex waveforms."""
+def evaluate_on_waveforms(model: nn.Module, X_wave: np.ndarray, y_true: np.ndarray, mode: str, device: torch.device):
     model.eval()
     extractor = utils.extract_1d_features if mode == "1d" else utils.extract_2d_spectrogram
-    feats = np.stack([extractor(sig) for sig in X_noisy], axis=0)
+    feats = np.stack([extractor(sig) for sig in X_wave], axis=0)
 
     probs_list = []
     for i in range(0, len(feats), BATCH_SIZE):
         xb = torch.from_numpy(feats[i : i + BATCH_SIZE]).to(device)
-        logits = model(xb)
-        probs_list.append(torch.softmax(logits, dim=1).cpu().numpy())
+        probs_list.append(torch.softmax(model(xb), dim=1).cpu().numpy())
 
     probs = np.concatenate(probs_list, axis=0)
     preds = np.argmax(probs, axis=1)
 
-    acc = float(accuracy_score(y_true, preds))
-    f1 = float(f1_score(y_true, preds, average="macro"))
-    recall = float(recall_score(y_true, preds, average="macro"))
-    auc = float(roc_auc_score(y_true, probs, multi_class="ovr", average="macro"))
-    cm = confusion_matrix(y_true, preds)
-    return {"acc": acc, "auc": auc, "f1": f1, "recall": recall, "cm": cm.tolist()}
+    return {
+        "acc": float(accuracy_score(y_true, preds)),
+        "auc": float(roc_auc_score(y_true, probs, multi_class="ovr", average="macro")),
+        "f1": float(f1_score(y_true, preds, average="macro")),
+        "recall": float(recall_score(y_true, preds, average="macro")),
+        "cm": confusion_matrix(y_true, preds).tolist(),
+    }
+
+
+def generate_and_verify_noisy_set(X_clean: np.ndarray, noise_type: str, snr_db: float, seed: int):
+    """Generate noisy test set and verify average empirical SNR matches target SNR."""
+    rng = np.random.default_rng(seed)
+    X_noisy = np.stack([utils.add_radar_noise(sig, noise_type, snr_db, rng) for sig in X_clean], axis=0)
+    emp_snrs = [utils.measure_empirical_snr_db(c, n) for c, n in zip(X_clean[:20], X_noisy[:20])]
+    mean_snr = float(np.mean(emp_snrs))
+    assert abs(mean_snr - snr_db) < 0.1, f"SNR verification failed for {noise_type} @ {snr_db} dB: got {mean_snr:.2f} dB"
+    return X_noisy, mean_snr
 
 
 def benchmark_latency(model: nn.Module, X_sample: np.ndarray, mode: str, device: torch.device, n_runs: int = 200):
-    """Measure average single-sample preprocessing latency and model inference latency (ms)."""
     extractor = utils.extract_1d_features if mode == "1d" else utils.extract_2d_spectrogram
     model.eval()
 
-    # Warm-up
     for i in range(10):
         f = extractor(X_sample[i % len(X_sample)])
         xb = torch.from_numpy(f).unsqueeze(0).to(device)
         with torch.no_grad():
             _ = model(xb)
 
-    # 1. Preprocessing latency (CPU)
     t0 = time.perf_counter()
-    cached_tensors = []
+    cached = []
     for i in range(n_runs):
         f = extractor(X_sample[i % len(X_sample)])
-        cached_tensors.append(torch.from_numpy(f).unsqueeze(0).to(device))
+        cached.append(torch.from_numpy(f).unsqueeze(0).to(device))
     prep_ms = (time.perf_counter() - t0) * 1000.0 / n_runs
 
-    # 2. Model inference latency
     if device.type == "cuda":
         torch.cuda.synchronize()
     t1 = time.perf_counter()
     with torch.no_grad():
-        for xb in cached_tensors:
+        for xb in cached:
             _ = model(xb)
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -207,71 +222,107 @@ def benchmark_latency(model: nn.Module, X_sample: np.ndarray, mode: str, device:
 
 
 # =============================================================================
-# PLOTTING HELPERS (PUBLICATION-READY)
+# PLOTTING HELPERS
 # =============================================================================
-def plot_snr_curves(results: dict, out_path: Path):
-    fig, axes = plt.subplots(2, 3, figsize=(16, 9), sharex=True)
-    snrs = SNR_LEVELS[::-1]  # -10 dB to +20 dB left-to-right
-
-    for col, ntype in enumerate(NOISE_TYPES):
-        acc_1d = [results[ntype][str(s)]["1d"]["acc"] * 100 for s in snrs]
-        acc_2d = [results[ntype][str(s)]["2d"]["acc"] * 100 for s in snrs]
-        auc_1d = [results[ntype][str(s)]["1d"]["auc"] for s in snrs]
-        auc_2d = [results[ntype][str(s)]["2d"]["auc"] for s in snrs]
-
-        # Row 0: Accuracy vs SNR
-        axes[0, col].plot(snrs, acc_1d, "o-", linewidth=2, label="1D TCN-Transformer")
-        axes[0, col].plot(snrs, acc_2d, "s--", linewidth=2, label="2D ResNet-18 (STFT)")
-        axes[0, col].set_title(f"{ntype.upper()} Noise — Accuracy vs. SNR")
-        axes[0, col].set_ylabel("Accuracy (%)")
-        axes[0, col].set_ylim(25, 103)
-        axes[0, col].grid(True, linestyle=":", alpha=0.7)
-        axes[0, col].legend()
-
-        # Row 1: Macro AUC-ROC vs SNR
-        axes[1, col].plot(snrs, auc_1d, "o-", linewidth=2, label="1D TCN-Transformer")
-        axes[1, col].plot(snrs, auc_2d, "s--", linewidth=2, label="2D ResNet-18 (STFT)")
-        axes[1, col].set_title(f"{ntype.upper()} Noise — Macro AUC-ROC vs. SNR")
-        axes[1, col].set_xlabel("SNR (dB)")
-        axes[1, col].set_ylabel("Macro AUC-ROC")
-        axes[1, col].set_ylim(0.45, 1.03)
-        axes[1, col].grid(True, linestyle=":", alpha=0.7)
-        axes[1, col].legend()
-
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=200)
-    plt.close(fig)
-
-
-def plot_confusion_matrices(results: dict, class_names: list[str], out_path: Path):
-    configs = [
-        ("AWGN (0 dB) — 1D Model", results["awgn"]["0.0"]["1d"]["cm"]),
-        ("AWGN (0 dB) — 2D Model", results["awgn"]["0.0"]["2d"]["cm"]),
-        ("Pareto (0 dB) — 1D Model", results["pareto"]["0.0"]["1d"]["cm"]),
-        ("Pareto (0 dB) — 2D Model", results["pareto"]["0.0"]["2d"]["cm"]),
+def plot_snr_curves_4noises(exp_a: dict, out_path: Path):
+    fig, axes = plt.subplots(2, 4, figsize=(19, 8.2), sharex=True)
+    snrs = SNR_LEVELS[::-1]
+    styles = [
+        ("1d", "1D TCN-Transf. (141K)", "o-", "#1E5AA8"),
+        ("2d_lite", "2D Lite-CNN (134K)", "^-.", "#2F855A"),
+        ("2d_resnet", "2D ResNet-18 (2.80M)", "s--", "#D95F02"),
     ]
-    fig, axes = plt.subplots(1, 4, figsize=(18, 4.3))
-    for ax, (title, cm_list) in zip(axes, configs):
-        cm = np.array(cm_list)
-        im = ax.imshow(cm, cmap="Blues", vmin=0, vmax=cm.sum(axis=1).max())
-        ax.set_title(title, fontsize=10)
-        ax.set_xticks(range(len(class_names)))
-        ax.set_yticks(range(len(class_names)))
-        ax.set_xticklabels(class_names, rotation=20, ha="right", fontsize=8.5)
-        ax.set_yticklabels(class_names, fontsize=8.5)
-        ax.set_xlabel("Predicted")
-        ax.set_ylabel("True")
-        for i in range(cm.shape[0]):
-            for j in range(cm.shape[1]):
-                color = "white" if cm[i, j] > cm.max() * 0.5 else "black"
-                ax.text(j, i, str(cm[i, j]), ha="center", va="center", color=color, fontweight="bold")
+    titles = ["AWGN (Seen 5–20 dB)", "Impulsive (Unseen)", "Pareto (Unseen)", "Multipath (Unseen)"]
+
+    for col, (ntype, title) in enumerate(zip(NOISE_TYPES, titles)):
+        for key, label, fmt, color in styles:
+            accs = [exp_a[ntype][str(s)][key]["acc"] * 100 for s in snrs]
+            aucs = [exp_a[ntype][str(s)][key]["auc"] for s in snrs]
+            axes[0, col].plot(snrs, accs, fmt, color=color, linewidth=1.9, markersize=5, label=label)
+            axes[1, col].plot(snrs, aucs, fmt, color=color, linewidth=1.9, markersize=5, label=label)
+
+        axes[0, col].axvline(0, color="#999999", linestyle=":", linewidth=0.9)
+        axes[0, col].set_title(title, fontsize=10, fontweight="bold")
+        axes[0, col].set_ylim(28, 104)
+        axes[0, col].grid(True, linestyle=":", alpha=0.6)
+        if col == 0:
+            axes[0, col].set_ylabel("Accuracy (%)")
+        if col == 3:
+            axes[0, col].legend(loc="lower right", fontsize=8)
+
+        axes[1, col].axvline(0, color="#999999", linestyle=":", linewidth=0.9)
+        axes[1, col].set_xlabel("SNR / SIR (dB)")
+        axes[1, col].set_ylim(0.48, 1.03)
+        axes[1, col].set_xticks(snrs)
+        axes[1, col].grid(True, linestyle=":", alpha=0.6)
+        if col == 0:
+            axes[1, col].set_ylabel("Macro AUC-ROC")
+
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def plot_unseen_angle_bars(exp_b: dict, out_path: Path):
+    conditions = ["clean", "awgn_0db", "impulsive_0db", "pareto_0db", "multipath_0db"]
+    labels = ["Clean", "AWGN\n(0 dB)", "Impulsive\n(0 dB)", "Pareto\n(0 dB)", "Multipath\n(0 dB)"]
+
+    x = np.arange(len(conditions))
+    width = 0.25
+
+    fig, ax = plt.subplots(figsize=(10.5, 4.8))
+    specs = [
+        ("1d", "1D TCN-Transf. (141K)", "#1E5AA8"),
+        ("2d_lite", "2D Lite-CNN (134K)", "#2F855A"),
+        ("2d_resnet", "2D ResNet-18 (2.80M)", "#D95F02"),
+    ]
+    for i, (key, name, color) in enumerate(specs):
+        vals = [exp_b[c][key]["acc"] * 100 for c in conditions]
+        bars = ax.bar(x + (i - 1) * width, vals, width, label=name, color=color)
+        for bar, v in zip(bars, vals):
+            ax.text(bar.get_x() + bar.get_width() / 2, v + 1.2, f"{v:.1f}%", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=9.5)
+    ax.set_ylabel("Unseen-Angle Test Accuracy (%)")
+    ax.set_ylim(0, 112)
+    ax.set_title("Experiment B: Unseen-Angle Generalization (Held-Out 45° & 135°, N = 390)", fontsize=11, fontweight="bold")
+    ax.grid(axis="y", linestyle=":", alpha=0.6)
+    ax.legend(loc="upper right", fontsize=8.5)
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def plot_confusion_matrices_0db(exp_a: dict, class_names: list[str], out_path: Path):
+    # 2 rows (AWGN 0 dB, Multipath 0 dB) x 3 cols (1D, 2D Lite, 2D ResNet)
+    rows_cfg = [("awgn", "AWGN 0 dB"), ("multipath", "Multipath 0 dB")]
+    cols_cfg = [("1d", "1D TCN-Transf."), ("2d_lite", "2D Lite-CNN"), ("2d_resnet", "2D ResNet-18")]
+
+    fig, axes = plt.subplots(2, 3, figsize=(13.5, 8.0))
+    for r, (nt, nt_lbl) in enumerate(rows_cfg):
+        for c, (mkey, mlbl) in enumerate(cols_cfg):
+            cm = np.array(exp_a[nt]["0.0"][mkey]["cm"])
+            ax = axes[r, c]
+            ax.imshow(cm, cmap="Blues", vmin=0, vmax=cm.sum(axis=1).max())
+            ax.set_title(f"{nt_lbl} — {mlbl}", fontsize=10, fontweight="bold")
+            ax.set_xticks(range(len(class_names)))
+            ax.set_yticks(range(len(class_names)))
+            ax.set_xticklabels(class_names, rotation=20, ha="right", fontsize=8.5)
+            ax.set_yticklabels(class_names, fontsize=8.5)
+            ax.set_xlabel("Predicted")
+            ax.set_ylabel("True")
+            for i in range(cm.shape[0]):
+                for j in range(cm.shape[1]):
+                    color = "white" if cm[i, j] > cm.max() * 0.5 else "black"
+                    ax.text(j, i, str(cm[i, j]), ha="center", va="center", color=color, fontweight="bold")
     plt.tight_layout()
     plt.savefig(out_path, dpi=200)
     plt.close(fig)
 
 
 # =============================================================================
-# MAIN BENCHMARK PIPELINE
+# MAIN EXECUTION
 # =============================================================================
 def main():
     set_seed(SEED)
@@ -279,90 +330,163 @@ def main():
     RESULTS_DIR.mkdir(exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Running 1D vs. 2D Radar Benchmark on device: {device}")
+    print(f"Running Expanded 3-Model, 4-Noise & Unseen-Angle Benchmark on device: {device}")
 
     data = np.load(DATASET_PATH, allow_pickle=True)
-    X_train, y_train = data["X_train"], data["y_train"]
-    X_val, y_val = data["X_val"], data["y_val"]
-    X_test, y_test = data["X_test"], data["y_test"]
+    X_train, y_train, meta_train = data["X_train"], data["y_train"], data["meta_train"]
+    X_val, y_val, meta_val = data["X_val"], data["y_val"], data["meta_val"]
+    X_test, y_test, meta_test = data["X_test"], data["y_test"], data["meta_test"]
     class_names = [str(c) for c in data["class_names"]]
 
-    # DataLoaders
-    tr_1d = DataLoader(RadarDataset(X_train, y_train, "1d", augment=TRAIN_AWGN_AUG, seed=SEED), batch_size=BATCH_SIZE, shuffle=True)
-    va_1d = DataLoader(RadarDataset(X_val, y_val, "1d", augment=False), batch_size=BATCH_SIZE, shuffle=False)
+    # -------------------------------------------------------------------------
+    # VERIFICATION CHECK A: CHRONOLOGICAL SPLIT INTEGRITY
+    # -------------------------------------------------------------------------
+    print("\n[Verification A] Experiment A (Chronological Split across all 9 angles):")
+    print(f"  Train: {X_train.shape}, class counts={np.bincount(y_train).tolist()}")
+    print(f"  Val  : {X_val.shape},   class counts={np.bincount(y_val).tolist()}")
+    print(f"  Test : {X_test.shape},  class counts={np.bincount(y_test).tolist()}")
 
-    tr_2d = DataLoader(RadarDataset(X_train, y_train, "2d", augment=TRAIN_AWGN_AUG, seed=SEED), batch_size=BATCH_SIZE, shuffle=True)
-    va_2d = DataLoader(RadarDataset(X_val, y_val, "2d", augment=False), batch_size=BATCH_SIZE, shuffle=False)
+    # Train all 3 models for Experiment A
+    models_a = {}
+    for key, label, mode, builder in MODEL_SPECS:
+        set_seed(SEED)
+        tr_loader = DataLoader(RadarDataset(X_train, y_train, mode, augment=TRAIN_AWGN_AUG, seed=SEED), batch_size=BATCH_SIZE, shuffle=True)
+        va_loader = DataLoader(RadarDataset(X_val, y_val, mode, augment=False), batch_size=BATCH_SIZE, shuffle=False)
+        model = builder(len(class_names)).to(device)
+        ckpt_path = CKPT_DIR / f"model_{key}.pth"
+        models_a[key] = train_model(model, tr_loader, va_loader, device, ckpt_path, f"[Exp A] {label}")
 
-    # 1. Train 1D Multi-Scale TCN-Transformer
-    model_1d = utils.MultiScaleTCNTransformer1D(in_channels=4, num_classes=len(class_names)).to(device)
-    model_1d, _ = train_model(model_1d, tr_1d, va_1d, device, CKPT_DIR / "model_1d.pth", "1D Multi-Scale TCN-Transformer")
+    # Evaluate Experiment A across Clean + 4 Noise Types x 6 SNRs
+    exp_a = {"clean": {}, "awgn": {}, "impulsive": {}, "pareto": {}, "multipath": {}}
+    print("\n" + "=" * 98)
+    print("EXPERIMENT A: HELD-OUT CHRONOLOGICAL TEST SET (243 SAMPLES, 4 NOISES, 3 MODELS)")
+    print("=" * 98)
+    print(f"{'Condition':22s} | {'Meas SNR':>8s} | {'1D TCN-Tr':>11s} | {'2D Lite-CNN':>11s} | {'2D ResNet18':>11s}")
+    print("-" * 98)
 
-    # 2. Train 2D Spectrogram ResNet-18
-    model_2d = utils.SpectrogramResNet18(in_channels=1, num_classes=len(class_names), base_width=32).to(device)
-    model_2d, _ = train_model(model_2d, tr_2d, va_2d, device, CKPT_DIR / "model_2d.pth", "2D Spectrogram ResNet-18")
-
-    # 3. Apple-to-Apple Evaluation on Identical Clean & Noisy Test Waveforms
-    results = {"clean": {}, "awgn": {}, "impulsive": {}, "pareto": {}}
-
-    print("\n" + "=" * 80)
-    print("COMPARATIVE EVALUATION ON HELD-OUT TEST SET (243 SAMPLES)")
-    print("=" * 80)
-    print(f"{'Condition':20s} | {'1D Acc':>8s} {'1D AUC':>8s} {'1D F1':>7s} | {'2D Acc':>8s} {'2D AUC':>8s} {'2D F1':>7s}")
-    print("-" * 80)
-
-    # Clean evaluation
-    r1_clean = evaluate_on_waveforms(model_1d, X_test, y_test, "1d", device)
-    r2_clean = evaluate_on_waveforms(model_2d, X_test, y_test, "2d", device)
-    results["clean"] = {"1d": r1_clean, "2d": r2_clean}
+    for key, _, mode, _ in MODEL_SPECS:
+        exp_a["clean"][key] = evaluate_on_waveforms(models_a[key], X_test, y_test, mode, device)
     print(
-        f"{'Clean':20s} | {r1_clean['acc']*100:7.2f}% {r1_clean['auc']:8.4f} {r1_clean['f1']:7.4f} | "
-        f"{r2_clean['acc']*100:7.2f}% {r2_clean['auc']:8.4f} {r2_clean['f1']:7.4f}"
+        f"{'Clean':22s} | {'   --   ':>8s} | "
+        f"{exp_a['clean']['1d']['acc']*100:10.2f}% | "
+        f"{exp_a['clean']['2d_lite']['acc']*100:10.2f}% | "
+        f"{exp_a['clean']['2d_resnet']['acc']*100:10.2f}%"
     )
 
-    # Noisy evaluation across SNR levels (identical noisy waveforms fed to both 1D & 2D)
     for n_idx, ntype in enumerate(NOISE_TYPES):
-        print("-" * 80)
+        print("-" * 98)
         for s_idx, snr in enumerate(SNR_LEVELS):
-            rng_eval = np.random.default_rng(1000 + n_idx * 100 + s_idx)
-            X_noisy = np.stack([utils.add_radar_noise(sig, ntype, snr, rng_eval) for sig in X_test], axis=0)
-
-            r1 = evaluate_on_waveforms(model_1d, X_noisy, y_test, "1d", device)
-            r2 = evaluate_on_waveforms(model_2d, X_noisy, y_test, "2d", device)
-            results[ntype][str(snr)] = {"1d": r1, "2d": r2}
+            X_noisy, mean_snr = generate_and_verify_noisy_set(X_test, ntype, snr, seed=2000 + n_idx * 100 + s_idx)
+            exp_a[ntype][str(snr)] = {}
+            for key, _, mode, _ in MODEL_SPECS:
+                exp_a[ntype][str(snr)][key] = evaluate_on_waveforms(models_a[key], X_noisy, y_test, mode, device)
 
             tag = f"{ntype.upper()} ({snr:+.0f} dB)"
             print(
-                f"{tag:20s} | {r1['acc']*100:7.2f}% {r1['auc']:8.4f} {r1['f1']:7.4f} | "
-                f"{r2['acc']*100:7.2f}% {r2['auc']:8.4f} {r2['f1']:7.4f}"
+                f"{tag:22s} | {mean_snr:+6.2f}dB | "
+                f"{exp_a[ntype][str(snr)]['1d']['acc']*100:10.2f}% | "
+                f"{exp_a[ntype][str(snr)]['2d_lite']['acc']*100:10.2f}% | "
+                f"{exp_a[ntype][str(snr)]['2d_resnet']['acc']*100:10.2f}%"
             )
 
-    # 4. Computational Efficiency Benchmark
-    lat_1d = benchmark_latency(model_1d, X_test, "1d", device)
-    lat_2d = benchmark_latency(model_2d, X_test, "2d", device)
-    results["efficiency"] = {"1d": lat_1d, "2d": lat_2d}
+    # Efficiency benchmark for all 3 models
+    eff = {}
+    print("\n" + "=" * 88)
+    print("COMPUTATIONAL EFFICIENCY BENCHMARK (SINGLE SAMPLE, END-TO-END, 200 RUNS)")
+    print("=" * 88)
+    print(f"{'Model':32s} | {'Params':>10s} | {'Preproc(ms)':>11s} | {'Infer(ms)':>10s} | {'Total(ms)':>10s}")
+    print("-" * 88)
+    for key, label, mode, _ in MODEL_SPECS:
+        eff[key] = benchmark_latency(models_a[key], X_test, mode, device)
+        print(
+            f"{label:32s} | {eff[key]['params']:10,d} | "
+            f"{eff[key]['preprocess_ms']:11.4f} | {eff[key]['inference_ms']:10.4f} | {eff[key]['total_ms']:10.4f}"
+        )
 
-    print("\n" + "=" * 80)
-    print("COMPUTATIONAL EFFICIENCY BENCHMARK (SINGLE SAMPLE, END-TO-END)")
-    print("=" * 80)
-    print(f"{'Model':28s} | {'Params':>10s} | {'Preproc (ms)':>12s} | {'Infer (ms)':>10s} | {'Total (ms)':>10s}")
-    print("-" * 80)
+    # -------------------------------------------------------------------------
+    # EXPERIMENT B: UNSEEN-ANGLE GENERALIZATION (TRAIN 7 ANGLES -> TEST 45° & 135°)
+    # -------------------------------------------------------------------------
+    tr_ang = meta_train[:, 1].astype(str)
+    va_ang = meta_val[:, 1].astype(str)
+
+    seen_tr_mask = ~np.isin(tr_ang, UNSEEN_ANGLES)
+    seen_va_mask = ~np.isin(va_ang, UNSEEN_ANGLES)
+    unseen_te_mask = np.isin(tr_ang, UNSEEN_ANGLES)  # 2 unseen angles x 3 classes x 65 = 390 samples
+
+    X_tr_b, y_tr_b = X_train[seen_tr_mask], y_train[seen_tr_mask]
+    X_va_b, y_va_b = X_val[seen_va_mask], y_val[seen_va_mask]
+    X_te_b, y_te_b = X_train[unseen_te_mask], y_train[unseen_te_mask]
+
+    train_angles_set = sorted(set(tr_ang[seen_tr_mask]), key=float)
+    test_angles_set = sorted(set(tr_ang[unseen_te_mask]), key=float)
+    assert set(train_angles_set).isdisjoint(set(test_angles_set)), "ANGLE LEAKAGE DETECTED!"
+
+    print("\n" + "=" * 88)
+    print("[Verification B] Experiment B (Unseen-Angle Split — ZERO Angle Overlap Verified)")
+    print(f"  Seen Train/Val Angles ({len(train_angles_set)}): {train_angles_set}")
+    print(f"  Unseen Test Angles    ({len(test_angles_set)}): {test_angles_set}")
+    print(f"  Train: {X_tr_b.shape} {np.bincount(y_tr_b).tolist()} | Val: {X_va_b.shape} {np.bincount(y_va_b).tolist()} | Unseen Test: {X_te_b.shape} {np.bincount(y_te_b).tolist()}")
+    print("=" * 88)
+
+    models_b = {}
+    for key, label, mode, builder in MODEL_SPECS:
+        set_seed(SEED)
+        tr_loader = DataLoader(RadarDataset(X_tr_b, y_tr_b, mode, augment=TRAIN_AWGN_AUG, seed=SEED), batch_size=BATCH_SIZE, shuffle=True)
+        va_loader = DataLoader(RadarDataset(X_va_b, y_va_b, mode, augment=False), batch_size=BATCH_SIZE, shuffle=False)
+        model = builder(len(class_names)).to(device)
+        ckpt_path = CKPT_DIR / f"model_{key}_unseen_angle.pth"
+        models_b[key] = train_model(model, tr_loader, va_loader, device, ckpt_path, f"[Exp B Unseen] {label}")
+
+    exp_b = {}
+    print("\n" + "=" * 98)
+    print(f"EXPERIMENT B: UNSEEN-ANGLE TEST SET ({UNSEEN_ANGLES} deg, N={len(y_te_b)})")
+    print("=" * 98)
+    print(f"{'Condition':22s} | {'Meas SNR':>8s} | {'1D TCN-Tr':>11s} | {'2D Lite-CNN':>11s} | {'2D ResNet18':>11s}")
+    print("-" * 98)
+
+    exp_b["clean"] = {}
+    for key, _, mode, _ in MODEL_SPECS:
+        exp_b["clean"][key] = evaluate_on_waveforms(models_b[key], X_te_b, y_te_b, mode, device)
     print(
-        f"{'1D Multi-Scale TCN-Transf.':28s} | {lat_1d['params']:10,d} | "
-        f"{lat_1d['preprocess_ms']:12.4f} | {lat_1d['inference_ms']:10.4f} | {lat_1d['total_ms']:10.4f}"
-    )
-    print(
-        f"{'2D Spectrogram ResNet-18':28s} | {lat_2d['params']:10,d} | "
-        f"{lat_2d['preprocess_ms']:12.4f} | {lat_2d['inference_ms']:10.4f} | {lat_2d['total_ms']:10.4f}"
+        f"{'Clean (Unseen)':22s} | {'   --   ':>8s} | "
+        f"{exp_b['clean']['1d']['acc']*100:10.2f}% | "
+        f"{exp_b['clean']['2d_lite']['acc']*100:10.2f}% | "
+        f"{exp_b['clean']['2d_resnet']['acc']*100:10.2f}%"
     )
 
-    # 5. Save Plots & JSON Summary
-    plot_snr_curves(results, RESULTS_DIR / "snr_robustness_curves.png")
-    plot_confusion_matrices(results, class_names, RESULTS_DIR / "confusion_matrices_0db.png")
-    with open(RESULTS_DIR / "benchmark_summary.json", "w") as f:
-        json.dump(results, f, indent=2)
+    for n_idx, ntype in enumerate(NOISE_TYPES):
+        X_noisy_b, mean_snr = generate_and_verify_noisy_set(X_te_b, ntype, 0.0, seed=5000 + n_idx * 100)
+        ckey = f"{ntype}_0db"
+        exp_b[ckey] = {}
+        for key, _, mode, _ in MODEL_SPECS:
+            exp_b[ckey][key] = evaluate_on_waveforms(models_b[key], X_noisy_b, y_te_b, mode, device)
+        tag = f"{ntype.upper()} (0 dB)"
+        print(
+            f"{tag:22s} | {mean_snr:+6.2f}dB | "
+            f"{exp_b[ckey]['1d']['acc']*100:10.2f}% | "
+            f"{exp_b[ckey]['2d_lite']['acc']*100:10.2f}% | "
+            f"{exp_b[ckey]['2d_resnet']['acc']*100:10.2f}%"
+        )
 
-    print(f"\nSaved all plots and metrics to: {RESULTS_DIR.resolve()}")
+    # Save all plots and combined JSON
+    plot_snr_curves_4noises(exp_a, RESULTS_DIR / "snr_robustness_curves_4noises.png")
+    plot_confusion_matrices_0db(exp_a, class_names, RESULTS_DIR / "confusion_matrices_0db_3models.png")
+    plot_unseen_angle_bars(exp_b, RESULTS_DIR / "unseen_angle_comparison.png")
+
+    full_summary = {
+        "exp_a_chronological": exp_a,
+        "efficiency": eff,
+        "exp_b_unseen_angles": {
+            "train_angles": train_angles_set,
+            "unseen_test_angles": test_angles_set,
+            "results": exp_b,
+        },
+    }
+    out_json = RESULTS_DIR / "benchmark_summary_v2.json"
+    with open(out_json, "w") as f:
+        json.dump(full_summary, f, indent=2)
+
+    print(f"\nSaved all v2 plots and JSON summary -> {out_json.resolve()}")
 
 
 if __name__ == "__main__":
